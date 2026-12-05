@@ -220,8 +220,9 @@ static OpOperand *getSteeredOperand(Operation *op) {
 
 /// Whether control may reach `op` through a new block right before it
 /// without breaking dominance. That holds unless an op at or after `op` uses
-/// a value, other than an alloca or `op`'s own steered operand, that is
-/// defined in `op`'s region before `op` or in another block of the region.
+/// a value, other than an alloca, an argument of the region's entry block or
+/// `op`'s own steered operand, that is defined in `op`'s region before `op` or
+/// in another block of the region.
 static bool canBranchTo(Operation *op) {
   Region *region = op->getParentRegion();
   Block *block = op->getBlock();
@@ -232,7 +233,9 @@ static bool canBranchTo(Operation *op) {
     Operation *def = value.getDefiningOp();
     Block *defBlock =
         def ? def->getBlock() : cast<BlockArgument>(value).getOwner();
-    if (defBlock->getParent() != region || isa_and_present<cir::AllocaOp>(def))
+    if (defBlock->getParent() != region ||
+        isa_and_present<cir::AllocaOp>(def) ||
+        (!def && defBlock->isEntryBlock()))
       return true;
     return defBlock == block && def && !def->isBeforeInBlock(op);
   };
@@ -651,6 +654,15 @@ void GotoRewriter::rewrite(MutableArrayRef<Jump> jumps) {
   resetInCatchHandlers();
 }
 
+/// Returns the closest region that holds every block of `blocks`.
+static Region *getCommonRegion(ArrayRef<Block *> blocks) {
+  Region *common = blocks.front()->getParent();
+  for (Block *block : blocks.drop_front())
+    while (!common->isAncestor(block->getParent()))
+      common = common->getParentOp()->getParentRegion();
+  return common;
+}
+
 namespace {
 
 struct GotoEliminationPass
@@ -659,6 +671,10 @@ struct GotoEliminationPass
 
   void runOnOperation() override;
   void runOnFunction(cir::FuncOp func, ArrayRef<StringRef> attrLabels);
+  void normalizeComputedGotos(cir::FuncOp func, IRRewriter &rewriter,
+                              ArrayRef<StringRef> attrLabels,
+                              llvm::StringSet<> &labelNames,
+                              unsigned &nextLabel);
 };
 
 } // namespace
@@ -972,6 +988,145 @@ static void normalizeNestedCases(cir::FuncOp func, IRRewriter &rewriter,
   }
 }
 
+/// Rewrites the `cir.indirect_goto` ops of `func` into branches to one block
+/// that takes the address as an argument and branches on it with
+/// `cir.indirect_br`, as classic codegen's single `indirectgoto` block does.
+/// That block sits in the closest region that holds every label whose address
+/// is taken; a computed goto in another region stores its address in a slot
+/// and becomes a goto to a block that loads it. A label outside the region
+/// hands its name, and with it its address, to a stub in the region, which
+/// goes on to the label with a goto. The gotos this creates are then routed
+/// like any other.
+void GotoEliminationPass::normalizeComputedGotos(cir::FuncOp func,
+                                                 IRRewriter &rewriter,
+                                                 ArrayRef<StringRef> attrLabels,
+                                                 llvm::StringSet<> &labelNames,
+                                                 unsigned &nextLabel) {
+  // The labels attributes name come first, then those of cir.block_address
+  // ops in IR order, as the successors of classic codegen's indirectbr.
+  SmallVector<cir::IndirectGotoOp> indirectGotos;
+  llvm::SmallSetVector<StringRef, 8> taken(llvm::from_range, attrLabels);
+  llvm::StringMap<cir::LabelOp> labels;
+  llvm::StringMap<SmallVector<cir::GotoOp, 2>> gotosTo;
+  func.walk([&](Operation *op) {
+    if (auto indirect = dyn_cast<cir::IndirectGotoOp>(op))
+      indirectGotos.push_back(indirect);
+    else if (auto blockAddr = dyn_cast<cir::BlockAddressOp>(op))
+      taken.insert(blockAddr.getBlockAddrInfo().getLabel());
+    else if (auto label = dyn_cast<cir::LabelOp>(op))
+      labels.try_emplace(label.getLabel(), label);
+    else if (auto gotoOp = dyn_cast<cir::GotoOp>(op))
+      gotosTo[gotoOp.getLabel()].push_back(gotoOp);
+  });
+  if (indirectGotos.empty())
+    return;
+
+  // With no label's address taken, a computed goto has nowhere to go.
+  if (taken.empty()) {
+    for (cir::IndirectGotoOp indirect : indirectGotos) {
+      rewriter.setInsertionPoint(indirect);
+      rewriter.replaceOpWithNewOp<cir::UnreachableOp>(indirect);
+    }
+    numComputedGotos += indirectGotos.size();
+    return;
+  }
+
+  // Sema keeps a computed goto and the labels it may reach in one OpenMP
+  // region; a foreign op in between can't share the slot.
+  SmallVector<cir::LabelOp> targets;
+  for (StringRef name : taken)
+    targets.push_back(labels.lookup(name));
+  Block *scope = cir::getAllocaScopeBlock(indirectGotos.front());
+  auto isRoutable = [&](Operation *op) {
+    return op && !isInForeignOp(op) && cir::getAllocaScopeBlock(op) == scope;
+  };
+  if (!llvm::all_of(indirectGotos, isRoutable) ||
+      !llvm::all_of(targets, isRoutable))
+    return;
+
+  SmallVector<Block *> targetBlocks = llvm::map_to_vector(
+      targets, [](cir::LabelOp label) { return label->getBlock(); });
+  Region *region = getCommonRegion(targetBlocks);
+  SmallVector<Location> gotoLocs = llvm::map_to_vector(
+      indirectGotos, [](cir::IndirectGotoOp op) { return op.getLoc(); });
+  Location loc = FusedLoc::get(func.getContext(), gotoLocs);
+  Type addrType = indirectGotos.front().getAddr().getType();
+  OpBuilder::InsertionGuard guard(rewriter);
+
+  // New blocks go at the end of a function, as classic codegen's, but before
+  // the last block of a nested region, which if, scope and loop regions leave
+  // from.
+  // A region of one block first gets a separate last block, so that the new
+  // blocks never become the entry block.
+  if (!isa<cir::FuncOp>(region->getParentOp()) && region->hasOneBlock()) {
+    Block &only = region->front();
+    rewriter.splitBlock(&only, only.getTerminator()->getIterator());
+    rewriter.setInsertionPointToEnd(&only);
+    cir::BrOp::create(rewriter, loc, &region->back());
+  }
+  auto createBlock = [&](TypeRange types = {}, ArrayRef<Location> locs = {}) {
+    if (isa<cir::FuncOp>(region->getParentOp()))
+      return rewriter.createBlock(region, region->end(), types, locs);
+    return rewriter.createBlock(&region->back(), types, locs);
+  };
+  Block *dispatch = createBlock(addrType, loc);
+
+  SmallVector<Block *> successors;
+  for (cir::LabelOp label : targets) {
+    Block *block = label->getBlock();
+    assert(!block->isEntryBlock() && "CIRGen starts a block for each label");
+    if (block->getParent() != region) {
+      // The stub takes the label's name, so every `&&label` now means the
+      // stub; plain gotos to the label go straight to its code.
+      Location labelLoc = label.getLoc();
+      std::string inner =
+          getFreshLabel(labelNames, nextLabel, label.getLabel());
+      for (cir::GotoOp gotoOp : gotosTo.lookup(label.getLabel()))
+        rewriter.modifyOpInPlace(gotoOp, [&] { gotoOp.setLabel(inner); });
+      Block *stub = createBlock();
+      rewriter.moveOpBefore(label, stub, stub->end());
+      rewriter.setInsertionPointToEnd(stub);
+      cir::GotoOp::create(rewriter, labelLoc, inner);
+      rewriter.setInsertionPointToStart(block);
+      cir::LabelOp::create(rewriter, labelLoc, inner);
+      block = stub;
+    }
+    successors.push_back(block);
+  }
+  rewriter.setInsertionPointToEnd(dispatch);
+  SmallVector<ValueRange> successorOperands(successors.size(), ValueRange());
+  cir::IndirectBrOp::create(rewriter, loc, dispatch->getArgument(0),
+                            /*poison=*/false, successorOperands, successors);
+
+  // A computed goto in another region stores its address and goes through a
+  // goto to a block that loads it.
+  cir::AllocaOp addrSlot;
+  std::string routedName;
+  for (cir::IndirectGotoOp indirect : indirectGotos) {
+    rewriter.setInsertionPoint(indirect);
+    if (indirect->getParentRegion() == region) {
+      rewriter.replaceOpWithNewOp<cir::BrOp>(indirect, dispatch,
+                                             indirect.getAddr());
+      continue;
+    }
+    if (!addrSlot) {
+      OpBuilder::InsertionGuard routedGuard(rewriter);
+      addrSlot = cir::createEntryAlloca(*scope, addrType, rewriter, loc,
+                                        "__indirect_goto_addr");
+      addrSlot.setGotoDestSlot(true);
+      routedName = getFreshLabel(labelNames, nextLabel, "indirect");
+      rewriter.createBlock(dispatch);
+      cir::LabelOp::create(rewriter, loc, routedName);
+      Value addr = cir::LoadOp::create(rewriter, loc, addrSlot);
+      cir::BrOp::create(rewriter, loc, dispatch, addr);
+    }
+    cir::StoreOp::create(rewriter, indirect.getLoc(), indirect.getAddr(),
+                         addrSlot);
+    rewriter.replaceOpWithNewOp<cir::GotoOp>(indirect, routedName);
+  }
+  numComputedGotos += indirectGotos.size();
+}
+
 void GotoEliminationPass::runOnOperation() {
   ModuleOp module = getOperation();
   AttrBlockAddressLabels attrLabels = collectAttrBlockAddressLabels(module);
@@ -994,6 +1149,7 @@ void GotoEliminationPass::runOnFunction(cir::FuncOp func,
     unsigned nextLabel = 0;
     normalizeNestedCases(func, rewriter, labelNames, nextLabel);
     hoistPreCaseCode(func, rewriter, labelNames, nextLabel);
+    normalizeComputedGotos(func, rewriter, attrLabels, labelNames, nextLabel);
   }
 
   llvm::DenseMap<StringAttr, cir::LabelOp> labels;

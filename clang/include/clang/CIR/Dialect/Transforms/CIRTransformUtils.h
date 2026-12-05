@@ -69,6 +69,12 @@ void collectUnreachable(mlir::Operation *parent,
 /// block of the function.
 mlir::Block *getAllocaScopeBlock(mlir::Operation *op);
 
+/// Creates an alloca of \p type named `name` at the start of \p entry, aligned
+/// as the module's data layout says.
+cir::AllocaOp createEntryAlloca(mlir::Block &entry, mlir::Type type,
+                                mlir::OpBuilder &builder, mlir::Location loc,
+                                llvm::StringRef name);
+
 /// Creates a signed 32-bit alloca named `name` at the start of \p entry, for
 /// the destination ids of branches that share a dispatch.
 cir::AllocaOp createDestSlot(mlir::Block &entry, mlir::OpBuilder &builder,
