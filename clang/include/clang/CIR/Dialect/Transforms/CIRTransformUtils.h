@@ -64,9 +64,9 @@ void collectUnreachable(mlir::Operation *parent,
                         llvm::SmallVectorImpl<mlir::Operation *> &ops);
 
 /// Returns the block that holds the allocas of code at \p op: the entry block
-/// of the closest enclosing region whose op is isolated from above or an
-/// outlineable OpenMP op, such as omp.parallel. Normally that is the entry
-/// block of the function.
+/// of the closest enclosing region whose op is isolated from above, an
+/// outlineable OpenMP op, such as omp.parallel, or an OpenACC compute op, such
+/// as acc.parallel. Normally that is the entry block of the function.
 mlir::Block *getAllocaScopeBlock(mlir::Operation *op);
 
 /// Creates an alloca of \p type named `name` at the start of \p entry, aligned

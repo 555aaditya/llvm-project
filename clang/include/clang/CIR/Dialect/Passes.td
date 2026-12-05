@@ -143,10 +143,12 @@ def GotoElimination : CIRPass<"cir-goto-elimination", "mlir::ModuleOp"> {
     routed there like a goto. A label outside that region hands its name, and
     with it its address, to a stub next to the block that goes on to the label.
 
-    Gotos this cannot route yet are left for `cir-goto-solver`. A label that no
-    remaining goto names and whose address is not taken is erased. A label's
-    address is taken by a `cir.block_address` op, or by a block address
-    attribute of a `cir.global` or `cir.const` anywhere in the module.
+    No `cir.goto` or `cir.indirect_goto` is left afterwards; one the pass
+    cannot route, such as a jump into a statement expression that Sema
+    rejects, is an error. A label that no goto names and whose address is not
+    taken is erased. A label's address is taken by a `cir.block_address` op,
+    or by a block address attribute of a `cir.global` or `cir.const` anywhere
+    in the module.
   }];
   let constructor = "mlir::createGotoEliminationPass()";
   let dependentDialects = ["cir::CIRDialect"];
@@ -180,7 +182,7 @@ def CIRFoldGotoDispatch : CIRPass<"cir-fold-goto-dispatch", "cir::FuncOp"> {
     into its predecessor. This repeats until nothing changes. Dispatches that
     nothing reaches any more are erased, and so is the slot once nothing loads
     it. Each slot is folded in the region whose entry block holds it: the
-    function body, or an OpenMP region with allocas of its own.
+    function body, or an OpenMP or OpenACC region with allocas of its own.
 
     A label whose block then only branches on, such as the stub that goto
     elimination puts next to an indirect branch, moves onto the code it
@@ -198,16 +200,6 @@ def CIRFoldGotoDispatch : CIRPass<"cir-fold-goto-dispatch", "cir::FuncOp"> {
     Statistic<"numErasedSlots", "erased-slots",
               "Goto destination slots erased">,
   ];
-}
-
-def GotoSolver : CIRPass<"cir-goto-solver", "mlir::ModuleOp"> {
-  let summary = "Replaces goto operations with branches";
-  let description = [{
-    This pass transforms CIR and replaces goto-s with branch
-    operations to the proper blocks.
-  }];
-  let constructor = "mlir::createGotoSolverPass()";
-  let dependentDialects = ["cir::CIRDialect"];
 }
 
 def CXXABILowering : CIRPass<"cir-cxxabi-lowering", "mlir::ModuleOp"> {

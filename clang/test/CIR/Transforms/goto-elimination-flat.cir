@@ -1,4 +1,4 @@
-// RUN: cir-opt %s -cir-goto-solver --verify-roundtrip -o - | FileCheck %s
+// RUN: cir-opt %s -cir-goto-elimination --verify-roundtrip -o - | FileCheck %s
 
 !void = !cir.void
 !s64i = !cir.int<s, 64>
